@@ -48,6 +48,19 @@ No aplicar esta regla a los flujos que salen de compuertas de decisión: conserv
 
 Mantén los IDs del borrador cuando el elemento no cambia (estabilidad entre ejecuciones). Los IDs siguen `^[A-Za-z_][A-Za-z0-9_.-]*$`. Mantén `review_status.state = "PENDIENTE"`.
 
+## Vista general por actividades (`functional-view.json`)
+
+Cuando el orquestador te pida la vista general (porque la vista automática es extensa, repite actividades o tiene nombres con código), aplica la sección «Vista general por actividades» de `docs/modeling-rules.md`:
+
+- 7 a 15 actividades numeradas en el orden de la ruta principal; ≤ ~12 decisiones; nunca la misma actividad dos veces seguidas.
+- Decisiones y condiciones de flujo redactadas como preguntas/frases de negocio; nunca `== null`, `!=`, `&&`, `instanceof`, `getX()`, «¿Cumple la condición…?», «Retorno anticipado» ni «Evaluar…».
+- Variantes con la misma secuencia en una sola rama; finales distintos para éxito, rechazo y error (aunque compartan HTTP 200); unión de errores antes de una única actividad de respuesta de error.
+- Un pool externo por cada sistema invocado y un almacén por base de datos, con `data_access` en las actividades que la usan.
+- Evidencias reales (archivo relativo a `source/`, líneas y snippet existentes); lo agrupado `INFERIDA`, lo no resoluble `DESCONOCIDA` con incertidumbre.
+- `covers` debe cubrir con ids de la vista **todos** los eventos finales, las actividades con acceso a datos y las decisiones del detalle (`process-definition.json`).
+
+Salida: un único JSON `{ "process_id", "justification", "definition": <process-definition con abstraction_level FUNCIONAL y el mismo id/entry_point del detalle>, "covers": { "<id vista>": ["<id detalle>", ...] } }`. No modificas el detalle.
+
 ## Salida
 
 Un **único bloque JSON** que cumpla `schemas/process-definition.schema.json`, y después «Decisiones de abstracción» e «Incertidumbres» en viñetas breves. Si recibes errores de validación del orquestador, corrige exactamente esos errores y vuelve a entregar el JSON completo.

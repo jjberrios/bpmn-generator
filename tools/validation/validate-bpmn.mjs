@@ -286,7 +286,36 @@ export async function validateBpmnXml(xml, { definition = null, sidecar = null }
   }
   mark('trazabilidad', n0);
 
+  // ---- legibilidad funcional (solo advertencias) ----
+  n0 = issues.length;
+  if (definition) checkFunctionalReadability(definition, add);
+  mark('legibilidad_funcional', n0);
+
   return finish(issues, checks, { metrics, traceability, stats: { nodes: allNodes.length, sequence_flows: allFlows.length, message_flows: (collab?.messageFlows || []).length, participants: participants.length, lanes: lanesAll.length } });
+}
+
+const CODE_NAME_RE = /[=!<>]=|&&|\|\||\(\s*\)|\binstanceof\b|\bnull\b|\.(get|set|is)[A-Z]\w*|¿Cumple la condición|Retorno anticipado|\(no resuelto\)/;
+const normName = (s) => String(s || '').replace(/^\s*\d+[.)]\s*/, '').trim().toLowerCase();
+
+// Señales de un diagrama demasiado técnico para la vista general por actividades.
+export function checkFunctionalReadability(definition, add, { maxActivities = 25, maxDecisions = 12 } = {}) {
+  const acts = new Map((definition.activities || []).map((a) => [a.id, a]));
+  const decisions = definition.decisions || [];
+  const outCount = new Map();
+  for (const f of definition.flows || []) outCount.set(f.from, (outCount.get(f.from) || 0) + 1);
+  for (const f of definition.flows || []) {
+    const a = acts.get(f.from), b = acts.get(f.to);
+    if (a && b && normName(a.name) && normName(a.name) === normName(b.name)) {
+      add('ADVERTENCIA', 'ACTIVIDADES_REPETIDAS_CONSECUTIVAS', b.id, `«${b.name}» repite la actividad anterior ${a.id}; agrúpelas en una sola actividad funcional`);
+    }
+  }
+  const splits = decisions.filter((d) => (outCount.get(d.id) || 0) >= 2).length;
+  if (acts.size > maxActivities || splits > maxDecisions) {
+    add('ADVERTENCIA', 'DIAGRAMA_EXTENSO', null, `La vista tiene ${acts.size} actividades y ${splits} decisiones (objetivo ≤ ${maxActivities} y ≤ ${maxDecisions}); prepare una vista general por actividades (functional-view.json)`);
+  }
+  for (const el of [...acts.values(), ...decisions]) {
+    if (CODE_NAME_RE.test(el.name || '')) add('ADVERTENCIA', 'NOMBRE_CON_CODIGO', el.id, `El nombre «${el.name}» contiene expresiones de código o rótulos técnicos; use una frase de negocio`);
+  }
 }
 
 function finish(issues, checks, extra) {

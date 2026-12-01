@@ -48,6 +48,7 @@ class Ctx:
     stack: tuple
     handlers: list  # pila compartida de marcos: cada marco = lista[Handler]
     returns: list = field(default_factory=list)
+    callbacks: dict = field(default_factory=dict)
 
 
 class TraceBuilder:
@@ -145,7 +146,33 @@ class TraceBuilder:
             return simple_type(node_text(src, expr.child_by_field_name("type")))
         if t == "string_literal":
             return "String"
+        if t == "parenthesized_expression" and expr.named_children:
+            return self.type_of(ctx, expr.named_children[0])
+        if t == "method_invocation":
+            obj = expr.child_by_field_name("object")
+            owner = ctx.cls if obj is None else self.idx.classes.get(self.type_of(ctx, obj))
+            args = expr.child_by_field_name("arguments")
+            values = args.named_children if args is not None else []
+            if owner is not None:
+                method = self.idx.find_method(owner, node_text(src, expr.child_by_field_name("name")),
+                                              len(values), [self.type_of(ctx, a) for a in values])
+                if method is not None:
+                    result = simple_type(method.return_type)
+                    params = next((c for c in method.node.named_children if c.type == "type_parameters"), None)
+                    if params is not None and any(
+                        p.named_children and node_text(owner.source, p.named_children[0]) == result
+                        for p in params.named_children
+                    ):
+                        bindings = [self.type_of(ctx, a) for (typ, _), a in zip(method.params, values) if typ == result]
+                        if bindings and bindings[0] and all(b == bindings[0] for b in bindings):
+                            return bindings[0]
+                        return None
+                    return result
         return None
+
+    @staticmethod
+    def method_key(owner: ClassInfo, method: MethodInfo) -> tuple:
+        return (owner.file, owner.name, method.name, tuple(t for t, _ in method.params))
 
     def is_field_ref(self, ctx: Ctx, expr) -> bool:
         src = ctx.cls.source
@@ -162,7 +189,7 @@ class TraceBuilder:
             if m.name == self.entry["method"] and m.line_start == self.entry.get("method_line", m.line_start):
                 mi = m
         locals_ = {n: t for t, n in mi.params}
-        ctx = Ctx(ci, mi, locals_, 0, ((ci.name, mi.name),), [])
+        ctx = Ctx(ci, mi, locals_, 0, (self.method_key(ci, mi),), [])
         label = f"{self.entry.get('http_method', '')} {self.entry.get('path', '')}".strip() or f"{ci.name}.{mi.name}"
         try:
             entry_id = self.node("entry", label, ctx, mi.node, outcome=None, ev_status="CONFIRMADA")
@@ -483,9 +510,6 @@ class TraceBuilder:
             ends = self.handle_invocation(inv, ends, ctx)
         return ends
 
-    def chain_root_is_simple(self, obj) -> bool:
-        return obj is None or obj.type in ("identifier", "this", "field_access")
-
     def handle_invocation(self, inv, ends: list, ctx: Ctx) -> list:
         src = ctx.cls.source
         name = node_text(src, inv.child_by_field_name("name"))
@@ -497,8 +521,17 @@ class TraceBuilder:
         if name == "orElseThrow" and args is not None and any(a.type in ("lambda_expression", "method_reference") for a in args.named_children):
             return self.handle_or_else_throw(inv, ends, ctx, args)
 
-        if obj is not None and not self.chain_root_is_simple(obj):
-            return ends  # cadena sobre resultados intermedios (builders, Optional.get(), etc.)
+        if obj is not None and obj.type == "identifier":
+            callback = ctx.callbacks.get(node_text(src, obj))
+            if callback is not None and (name, argc) == callback[:2]:
+                _, _, caller, expression, params = callback
+                body = expression.child_by_field_name("body")
+                sub = Ctx(caller.cls, caller.method, {**caller.locals, **params}, ctx.depth,
+                          ctx.stack, ctx.handlers)
+                if body.type != "block":
+                    return self.process_expressions(body, ends, sub)
+                tails = self.walk_stmts(body.named_children, ends, sub)
+                return tails + sub.returns
 
         if obj is None:
             target = ctx.cls
@@ -588,7 +621,7 @@ class TraceBuilder:
         return bool({a.name for a in ci.annotations} & {"Component", "Service", "Repository", "Configuration", "Controller", "RestController", "Stateless", "Stateful", "Singleton", "Path"})
 
     def inline_call(self, inv, impl: ClassInfo, m: MethodInfo, ends, ctx: Ctx, resolution: str, name: str) -> list:
-        key = (impl.name, m.name)
+        key = self.method_key(impl, m)
         label = f"Invoca {impl.name}.{m.name}()"
         if key in ctx.stack:
             nid = self.node("unresolved_call", f"{label} (recursión detectada)", ctx, inv, resolution="NO_RESUELTA")
@@ -603,7 +636,47 @@ class TraceBuilder:
         cid = self.node("call", label, ctx, inv, resolution=resolution)
         self.connect(ends, cid)
         sub = Ctx(impl, m, {n: t for t, n in m.params}, ctx.depth + 1, ctx.stack + (key,), ctx.handlers)
+        args = inv.child_by_field_name("arguments")
+        if args is not None:
+            for (typ, formal), actual in zip(m.params, args.named_children):
+                if actual.type != "lambda_expression":
+                    continue
+                callback = self.local_callback(impl, m, typ, formal, actual, ctx)
+                if callback is not None:
+                    sub.callbacks[formal] = callback
         return self.walk_method_body(sub, [(cid, "next", None)])
+
+    def local_callback(self, owner, method, typ, formal, actual, caller):
+        """Vincula lambdas de parámetros con interfaz funcional local inequívoca."""
+        body = owner.node.child_by_field_name("body")
+        if body is None:
+            return None
+        interfaces = [i for i in body.named_children if i.type == "interface_declaration"
+                      and node_text(owner.source, i.child_by_field_name("name")) == simple_type(typ)]
+        if len(interfaces) != 1:
+            return None
+        methods = [m for m in interfaces[0].child_by_field_name("body").named_children
+                   if m.type == "method_declaration"]
+        if len(methods) != 1 or methods[0].child_by_field_name("body") is not None:
+            return None
+        # Un parámetro reasignado deja de identificar al callback del llamador.
+        for assign in self._descendants(method.node, "assignment_expression"):
+            if node_text(owner.source, assign.child_by_field_name("left")) == formal:
+                return None
+        declaration = methods[0]
+        types = [node_text(owner.source, p.child_by_field_name("type"))
+                 for p in declaration.child_by_field_name("parameters").named_children
+                 if p.type == "formal_parameter"]
+        actual_params = actual.child_by_field_name("parameters")
+        if actual_params is None:
+            return None
+        actual_params = [actual_params] if actual_params.type == "identifier" else actual_params.named_children
+        names = [node_text(caller.cls.source, p if p.type == "identifier" else p.child_by_field_name("name"))
+                 for p in actual_params]
+        if len(types) != len(names) or not all(names):
+            return None
+        return (node_text(owner.source, declaration.child_by_field_name("name")), len(types),
+                caller, actual, dict(zip(names, types)))
 
     def handle_or_else_throw(self, inv, ends, ctx, args) -> list:
         src = ctx.cls.source
@@ -712,8 +785,15 @@ class TraceBuilder:
         if args is not None and args.named_children and args.named_children[0].type == "string_literal":
             sql = strip_quotes(node_text(src, args.named_children[0]))
         low = (sql or name).lower()
-        op = "write" if re.match(r"\s*(insert|update|delete|merge)", low) or name in ("update", "persist", "merge", "remove", "batchUpdate") else "read"
+        if recv_type.endswith("CallableStatement"):
+            op = "unknown"
+        elif re.match(r"\s*(insert|update|delete|merge)", low) or name in ("update", "executeUpdate", "persist", "merge", "remove", "batchUpdate"):
+            op = "write"
+        else:
+            op = "read"
         nid = self.node("persistence", f"Acceso a datos ({recv_type}.{name}){': ' + sql[:100] if sql else ''}", ctx, inv, mechanism=recv_type, operation=op, target=sql[:200] if sql else "")
+        if op == "unknown":
+            self.limitation("Se observa la ejecución JDBC del procedimiento, no si este lee, escribe o confirma cambios.", nid)
         self.connect(ends, nid)
         self.route_exception(nid, None, ctx, may_throw_unknown=True)
         return [(nid, "next", None)]
@@ -766,6 +846,7 @@ class TraceBuilder:
                 stack.append((e["to"], p + [e["to"]]))
         if stack:
             self.limitation(f"Se alcanzó el máximo de {MAX_PATHS} rutas enumeradas; existen más rutas sin listar.")
+        local_catches = {n["id"] for n in self.nodes if n["type"] == "catch" and n.get("resolution") != "INDIRECTA"}
         result = []
         for i, p in enumerate(paths, 1):
             term = nodes[p[-1]]
@@ -773,7 +854,8 @@ class TraceBuilder:
             m = re.match(r"(\d{3})", outcome)
             if term["type"] in ("return", "catch", "throw") and m:
                 code = int(m.group(1))
-                kind = "success" if code < 300 else ("rejection" if code < 500 and code not in (500,) else "error")
+                # Un catch local puede devolver HTTP 2xx con un cuerpo de error.
+                kind = ("unknown" if any(n in local_catches for n in p) else "success") if code < 300 else ("rejection" if code < 500 else "error")
                 if code in (502, 503, 504) or code >= 500:
                     kind = "error"
             else:

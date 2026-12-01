@@ -127,7 +127,7 @@ export function functionalServiceView(detail, opts = {}) {
   for (const a of def.activities) {
     if (!N.has(a.id)) continue;
     const m = /Invocar\s+([\w.]+)\(\)/.exec(a.name || '');
-    const techUnresolved = a.evidence_status === 'DESCONOCIDA' && m && TECH_CALL.test(m[1].split('.').pop());
+    const techUnresolved = a.evidence_status === 'DESCONOCIDA' && ((m && TECH_CALL.test(m[1].split('.').pop())) || /Invoca\s+\w*Utils?\.\w+\(\)/.test(a.description || ''));
     const errStep = ERR_STEP.test(a.name || '');
     if (!techUnresolved && !errStep) continue;
     const outs = out(a.id);
@@ -325,6 +325,58 @@ export function functionalServiceView(detail, opts = {}) {
     }
   }
 
+  // 5c2. Variantes por tipo de operación: nodos con la misma etiqueta normalizada (sin el sufijo de variante) y el mismo comportamiento
+  // posterior (bisimulación por particiones) se unifican en un solo tramo; el detalle de cada variante queda en cobertura y descripción.
+  {
+    const VAR = /(?:alta|porta|repo|ventas?)\s*(?:pre|post|varias?)/gi;
+    const label = (id) => {
+      const n = N.get(id), o = n.o;
+      const raw = unnumber(strip(o.name));
+      let l = raw;
+      if (n.t === 'decision') {
+        if (/^¿\s*is[A-Z]/.test(raw) || /^¿Cumple la condición de ejecutar/.test(raw)) l = raw;
+        else if (/null\?$/.test(raw)) l = '¿resultado nulo?';
+        else l = raw.replace(VAR, '');
+      } else l = raw.replace(VAR, '');
+      const ms = opts.methodsOf ? opts.methodsOf(coverOf(id), { strict: false }).join(',') : '';
+      return `${n.t}|${o.gateway || o.type}|${l}`;
+    };
+    const eligible = (id) => { const n = N.get(id); return n.t !== 'event' && out(id).length > 0 && !n.o.message_target_participant_id; };
+    const ids = [...N.keys()];
+    let cls = new Map(ids.map((i) => [i, N.get(i).t === 'event' ? `E:${i}` : label(i)]));
+    for (let it = 0; it < 60; it++) {
+      const next = new Map();
+      for (const i of ids) next.set(i, N.get(i).t === 'event' ? `E:${i}` : `${label(i)}>${out(i).map((f) => `${f.branch}|${f.name || ''}|${cls.get(f.to)}`).sort().join(';')}`);
+      const stable = new Set(next.values()).size === new Set(cls.values()).size;
+      cls = next;
+      if (stable) break;
+    }
+    const groups = new Map();
+    for (const i of ids) if (eligible(i)) groups.set(cls.get(i), [...(groups.get(cls.get(i)) || []), i]);
+    for (const list of groups.values()) {
+      if (list.length < 2) continue;
+      const keep = list[0];
+      for (const gone of list.slice(1)) {
+        for (const f of inn(gone)) if (f.from !== gone) f.to = keep;
+        F = F.filter((f) => f.from !== gone);
+        const ko = N.get(keep).o, go = N.get(gone).o;
+        ko.evidence_ids = union(ko.evidence_ids, go.evidence_ids);
+        if (N.get(keep).t === 'activity') {
+          ko.trace_nodes = union(ko.trace_nodes || [], go.trace_nodes || []);
+          ko.data_access = [...(ko.data_access || []), ...(go.data_access || [])].filter((x, i, arr) => arr.findIndex((y) => y.data_store_id === x.data_store_id && y.access === x.access) === i);
+          if (!ko.data_access.length) delete ko.data_access;
+        } else if (go.condition_text && !String(ko.condition_text || '').includes(go.condition_text)) {
+          ko.condition_text = `${ko.condition_text || ''}; variante: ${go.condition_text}`.slice(0, 1500);
+        }
+        if (go.evidence_status !== ko.evidence_status) ko.evidence_status = 'INFERIDA';
+        cover.set(keep, new Set([...coverOf(keep), ...coverOf(gone)]));
+        N.delete(gone);
+      }
+    }
+    const seenF = new Set();
+    F = F.filter((f) => { const k = `${f.from}|${f.to}|${f.branch}|${f.name || ''}`; if (seenF.has(k)) return false; seenF.add(k); return true; });
+  }
+
   // 5d. Cadenas de validación (guardas): decisiones consecutivas cuya rama de rechazo (pasos técnicos lineales)
   // termina en el mismo final se agrupan en una sola decisión de validación; el detalle queda en cobertura y descripción.
   const linearStep = (id) => isAct(id) && !isData(id) && mergeable(id) && inn(id).length === 1 && out(id).length === 1;
@@ -381,6 +433,113 @@ export function functionalServiceView(detail, opts = {}) {
     const ok = { id: uid(`FV_${id}_OK`), from: id, to: contTo, branch: 'default', name: 'SÍ', evidence_ids: gate.evidence_ids };
     F.push(ok, { id: uid(`FV_${id}_KO`), from: id, to: E, branch: 'false', name: 'NO', condition: 'alguna validación previa no se cumple', evidence_ids: gate.evidence_ids });
     gate.default_flow_id = ok.id;
+  }
+
+  // 5e. Pasos repetidos: actividades consecutivas con el mismo nombre funcional (p.ej. una validación por campo) se presentan
+  // como una sola actividad; el detalle de cada paso queda en cobertura, evidencias y descripción.
+  {
+    const sameLabel = (id) => { const o = N.get(id).o; return strip(ovName(id) || unnumber(o.name)).toLowerCase(); };
+    const plain = (id) => isAct(id) && !isData(id);
+    const mt = (id) => N.get(id).o.message_target_participant_id;
+    for (const id of orderFromStart()) {
+      if (!N.has(id) || !plain(id)) continue;
+      for (let guard = 0; guard < 200; guard++) {
+        const outs = out(id);
+        if (outs.length !== 1) break;
+        const nx = outs[0].to;
+        if (nx === id || !N.has(nx) || !plain(nx) || inn(nx).length !== 1 || sameLabel(nx) !== sameLabel(id) || (mt(id) && mt(nx))) break;
+        const allUnknown = N.get(id).o.evidence_status === 'DESCONOCIDA' && N.get(nx).o.evidence_status === 'DESCONOCIDA';
+        const no = N.get(nx).o, ko = N.get(id).o;
+        if (no.message_target_participant_id) ko.message_target_participant_id = no.message_target_participant_id;
+        if (no.type && no.type !== 'task' && (!ko.type || ko.type === 'task')) ko.type = no.type;
+        for (const m of def.message_flows || []) { if (m.from === nx) m.from = id; if (m.to === nx) m.to = id; }
+        F = F.filter((f) => f.id !== outs[0].id);
+        for (const f of out(nx)) f.from = id;
+        mergeInto(id, nx);
+        N.get(id).o.evidence_status = allUnknown ? 'DESCONOCIDA' : 'INFERIDA';
+      }
+    }
+  }
+
+  // 5f. Validaciones encadenadas: decisiones exclusivas consecutivas cuya rama de rechazo (tras pasos lineales) converge en el
+  // mismo nodo se agrupan en una sola decisión; los pasos de validación de la rama de rechazo se ubican antes de la decisión.
+  {
+    const lin = (id) => isAct(id) && !isData(id) && !N.get(id).o.message_target_participant_id && out(id).length === 1;
+    const path = (from) => { const p = [from]; let cur = from; while (lin(cur) && p.length < 20) { cur = out(cur)[0].to; if (p.includes(cur)) break; p.push(cur); } return p; };
+    const excl = (d) => isDec(d) && N.get(d).o.gateway !== 'parallel' && out(d).length === 2;
+    for (const head of orderFromStart()) {
+      if (!N.has(head) || !excl(head)) continue;
+      let pick = null;
+      for (const f of out(head)) {
+        const other = out(head).find((x) => x !== f);
+        const nx = other.to;
+        if (!excl(nx) || inn(nx).length !== 1) continue;
+        const p = path(f.to);
+        if (p.includes(nx)) continue;
+        if (out(nx).some((g) => !path(g.to).includes(nx) && path(g.to).some((x) => p.includes(x)))) { pick = { rej: f, cont: other, common: new Set(p) }; break; }
+      }
+      if (!pick) continue;
+      const guards = [head], rejFlows = [pick.rej];
+      let common = pick.common;
+      let contFlow = pick.cont;
+      for (let guard = 0; guard < 100; guard++) {
+        const d = contFlow.to;
+        if (!excl(d) || inn(d).length !== 1 || guards.includes(d)) break;
+        const r = out(d).find((g) => path(g.to).some((x) => common.has(x)));
+        if (!r) break;
+        const c = out(d).find((g) => g !== r);
+        if (path(r.to).includes(c.to)) break;
+        common = new Set(path(r.to).filter((x) => common.has(x)));
+        guards.push(d); rejFlows.push(r);
+        contFlow = c;
+      }
+      if (guards.length < 2) continue;
+      const T = path(pick.rej.to).find((x) => common.has(x));
+      const rejChains = rejFlows.flatMap((r) => { const p = path(r.to); return p.slice(0, p.indexOf(T)); });
+      if (N.get(T).t === 'event' || rejChains.some((a) => !/valid|error|excepci|rechaz/i.test(strip(ovName(a) || N.get(a).o.name)))) continue;
+      const shared = [...new Set(rejChains)];
+      // Solo se absorben pasos de rechazo exclusivos de la cadena (sin entradas externas).
+      const exclusive = shared.filter((a) => inn(a).every((f) => guards.includes(f.from) || shared.includes(f.from)));
+      const group = guards.map((m) => N.get(m).o);
+      const labels = guards.map((g) => strip(ovName(g) || unnumber(N.get(g).o.name))).join(' ');
+      const mandatory = /obligatori/i.test(labels);
+      const id = uid(`D_VAL_${head}`);
+      const conds = group.map((x) => x.condition_text).filter(Boolean);
+      const gate = {
+        id, name: nameOv[`D_VAL_${head}`] || (mandatory ? '¿Datos obligatorios completos?' : '¿Cumple las validaciones previas?'), gateway: 'exclusive', participant_id: N.get(head).o.participant_id,
+        condition_text: `Agrupa validaciones consecutivas con el mismo tratamiento de rechazo: ${conds.slice(0, 12).join('; ')}${conds.length > 12 ? ' …' : ''}`.slice(0, 1500),
+        evidence_ids: union(...group.map((x) => x.evidence_ids || [])), evidence_status: 'INFERIDA',
+      };
+      if (N.get(head).o.trace_node) gate.trace_node = N.get(head).o.trace_node;
+      nameOv[id] = gate.name;
+      const validators = exclusive.filter((a) => /^valida/i.test(strip(ovName(a) || unnumber(N.get(a).o.name))));
+      const rejSteps = exclusive.filter((a) => !validators.includes(a));
+      const ins = inn(head);
+      const contTo = contFlow.to;
+      N.set(id, { t: 'decision', o: gate });
+      cover.set(id, new Set([...guards].flatMap((m) => [...coverOf(m)])));
+      let entry = id;
+      if (validators.length) {
+        const keep = validators[0];
+        for (const v of validators.slice(1)) mergeInto(keep, v);
+        const ko = N.get(keep).o;
+        if (validators.length > 1 || guards.length > 1) nameOv[keep] = nameOv[keep] && /campos/i.test(nameOv[keep]) ? nameOv[keep] : (mandatory ? 'Validar campos obligatorios' : (ovName(keep) || unnumber(ko.name)));
+        ko.evidence_status = 'INFERIDA';
+        F = F.filter((f) => f.from !== keep && f.to !== keep);
+        F.push({ id: uid(`FV_${keep}_${id}`), from: keep, to: id, branch: 'default', evidence_ids: ko.evidence_ids });
+        entry = keep;
+      }
+      for (const f of ins) f.to = entry;
+      for (const m of guards) { F = F.filter((f) => f.from !== m); N.delete(m); omitted.add(m); }
+      for (const m of rejSteps.slice(1)) mergeInto(rejSteps[0], m);
+      F = F.filter((f) => !guards.includes(f.to) && !rejSteps.slice(1).includes(f.to) && !rejSteps.slice(1).includes(f.from) && !(rejSteps[0] && f.from === rejSteps[0]));
+      let koTo = T;
+      if (rejSteps.length) { F.push({ id: uid(`FV_${rejSteps[0]}_T`), from: rejSteps[0], to: T, branch: 'default', evidence_ids: N.get(rejSteps[0]).o.evidence_ids }); koTo = rejSteps[0]; }
+      const ok = { id: uid(`FV_${id}_OK`), from: id, to: contTo, branch: 'default', name: 'SÍ', evidence_ids: gate.evidence_ids };
+      F.push(ok, { id: uid(`FV_${id}_KO`), from: id, to: koTo, branch: 'false', name: 'NO', condition: mandatory ? 'algún dato obligatorio es nulo o vacío' : 'alguna validación previa no se cumple', evidence_ids: gate.evidence_ids });
+      gate.default_flow_id = ok.id;
+      F = F.filter((f) => N.has(f.from) && N.has(f.to));
+    }
   }
 
   // 6. Corredores de excepción: una sola compuerta agrupada hacia los manejadores que quedaron sin entrada.

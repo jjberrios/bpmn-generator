@@ -23,6 +23,7 @@ Modo DISCOVER (listar procesos) y paso previo a generar BPMN (definición de pro
 - Nivel funcional, no por método: agrupar validaciones, retornos anticipados y mapeos técnicos en actividades de negocio según funcionalidad e insumos (entradas/BD/integraciones); diagrama compacto (≤~25 actividades, ≤~12 decisiones).
 - El manejo/traducción de errores y las llamadas técnicas de infraestructura (`setLoginTimeout`, `close`, logs) NO son actividades: se omiten del diagrama (la vista funcional los elimina; quedan en la definición detallada).
 - No convertir cada método Java en tarea; no duplicar lógica compartida entre procesos (usar `related_processes`).
+- Si la vista automática queda extensa, repite actividades o conserva nombres con código, preparar la vista general por actividades `processes/<pid>/functional-view.json` (`docs/modeling-rules.md`, sección «Vista general por actividades»).
 
 ## Salida / criterios de éxito
 `process-definition.json` válida contra `schemas/process-definition.schema.json` y sin errores de `checkDefinition` (se comprueba en `generate`).

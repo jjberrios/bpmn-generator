@@ -205,6 +205,19 @@ async function writePng(svg, file) {
   }
 }
 
+// Vista funcional refinada (process-analyst): `functional-view.json` = { definition, covers: { <idVista>: [<idDetalle>...] } }.
+// Sustituye a la compactación automática; la cobertura del detalle se sigue comprobando y la revisión determinista
+// continúa contrastando la definición detallada con la traza.
+export function resolveFunctionalView(def, pdir, opts = {}) {
+  const file = path.join(pdir, 'functional-view.json');
+  if (!fs.existsSync(file)) return functionalServiceView(def, opts);
+  const fv = readJson(file);
+  const v = validateContract('process-definition', fv.definition);
+  if (!v.valid) throw new GenerationError('functional-view.json no cumple el contrato process-definition.', v.errors);
+  if (fv.definition.id !== def.id) throw new GenerationError(`functional-view.json pertenece a ${fv.definition.id}, no a ${def.id}.`, []);
+  return { definition: fv.definition, map: { source: 'functional-view.json', covers: fv.covers ?? {}, omitted_outcomes: [], omitted_error_handling: [] } };
+}
+
 function writeNamesTodo(pdir, detail, view, viewMap, funcNames, methodOf) {
   const file = path.join(pdir, 'functional-names.todo.json');
   const items = namesTodo(detail, view, viewMap, funcNames, methodOf);
@@ -228,7 +241,7 @@ export async function generate(projectId, processId, { root = ROOT, preview = tr
   const funcNames = fs.existsSync(namesFile) ? readJson(namesFile) : {};
   const traceForView = loadTrace(projectId, def.entry_point?.trace_id, root, processId);
   const methodByNode = new Map((traceForView?.nodes || []).map((n) => [n.id, n.class && n.method ? `${n.class}.${n.method}` : null]));
-  const { definition: view, map: viewMap } = functionalServiceView(def, { names: funcNames, methodOf: (id) => methodByNode.get(id) });
+  const { definition: view, map: viewMap } = resolveFunctionalView(def, pdir, { names: funcNames, methodOf: (id) => methodByNode.get(id) });
   const coverage = checkFunctionalCoverage(def, view, viewMap);
   writeNamesTodo(pdir, def, view, viewMap, funcNames, (id) => methodByNode.get(id));
   if (!coverage.valid) {

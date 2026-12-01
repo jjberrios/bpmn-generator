@@ -116,6 +116,65 @@ class JavaAnalysisTests(unittest.TestCase):
                 self.assertTrue(os.path.isfile(os.path.join(self.project, "source", e["file"])), e["file"])
 
 
+class CallResolutionTests(unittest.TestCase):
+    def test_lambda_local_solo_se_traza_al_invocarla_y_bajo_el_catch_del_ejecutor(self):
+        source = '''
+@RestController class Controller {
+    RestTemplate http;
+    private interface Request { Object invoke(String uri); }
+    @PostMapping("/run") Object run() {
+        ignore(uri -> http.getForObject(uri, Object.class));
+        return execute(uri -> { return http.postForObject(uri, null, Object.class); });
+    }
+    void ignore(Request callback) {}
+    Object execute(Request callback) {
+        try { return callback.invoke("/remote"); }
+        catch (Exception e) { return null; }
+    }
+}
+'''
+        with tempfile.TemporaryDirectory() as tmp:
+            with open(os.path.join(tmp, "Controller.java"), "w", encoding="utf-8") as f:
+                f.write(source)
+            idx = ProjectIndex(tmp, [{"path": "Controller.java", "category": "source", "language": "java"}])
+            trace = TraceBuilder(idx, discover_entry_points(idx)[0], "TR_EP1").build()
+        http = [n for n in trace["nodes"] if n["type"] == "external_call"]
+        self.assertEqual([n["operation"] for n in http], ["http_post"])
+        catches = {n["id"] for n in trace["nodes"] if n["type"] == "catch"}
+        self.assertTrue(any(e["from"] == http[0]["id"] and e["to"] in catches and e["kind"] == "exception"
+                            for e in trace["edges"]))
+
+    def test_receptor_generico_sobrecarga_y_respuesta_de_transporte(self):
+        source = '''
+@RestController class Controller {
+    TestService service;
+    @PostMapping("/run") Object run() {
+        try { return service.lookup(); }
+        catch (Exception e) { return service.fallback(); }
+    }
+}
+@Service class TestService {
+    TestRepository repo;
+    <T> T input(String label, T client) { return client; }
+    Object lookup() { return input("repo", repo).read(); }
+    Object fallback() { return fallback("error"); }
+    Object fallback(String reason) { return reason; }
+}
+@Repository class TestRepository {
+    JdbcTemplate jdbc;
+    Object read() { return jdbc.queryForList("SELECT id FROM records"); }
+}
+'''
+        with tempfile.TemporaryDirectory() as tmp:
+            with open(os.path.join(tmp, "Controller.java"), "w", encoding="utf-8") as f:
+                f.write(source)
+            idx = ProjectIndex(tmp, [{"path": "Controller.java", "category": "source", "language": "java"}])
+            trace = TraceBuilder(idx, discover_entry_points(idx)[0], "TR_EP1").build()
+        self.assertTrue(any(n["type"] == "persistence" and n["method"] == "read" for n in trace["nodes"]))
+        self.assertFalse(any("recursión" in n["label"] for n in trace["nodes"]))
+        self.assertEqual({p["kind"] for p in trace["paths"]}, {"success", "unknown"})
+
+
 class JdbcRegressionTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(prefix="bpmn_jdbc_")
@@ -163,6 +222,7 @@ class TestRepository {
         trace = TraceBuilder(self.idx, entry, "TR_EP1").build()
         persistence = [n for n in trace["nodes"] if n["type"] == "persistence"]
         self.assertEqual(len(persistence), 1)
+        self.assertEqual(persistence[0]["operation"], "unknown")
         self.assertIn("execute", persistence[0]["label"])
         catches = [n for n in trace["nodes"] if n["type"] == "catch"]
         self.assertTrue(catches)

@@ -369,11 +369,17 @@ export function draftProcess({ projectDir, traceId, allTraces = null, processId 
       // task
       const a = { id: key, name: (n.label || key).replace(/^Retorno anticipado:\s*/, 'Retorno anticipado: '), type: 'task', participant_id, description: n.label || '', evidence_ids: evIds, evidence_status: 'CONFIRMADA', trace_nodes: realNodes };
       if (n.type === 'persistence') {
-        const dsId = `DS_${slug(n.target || 'datos')}`;
-        if (!dataStores.has(dsId)) dataStores.set(dsId, { id: dsId, name: `Almacén de datos: ${n.target || 'desconocido'}`, evidence: [] });
-        dataStores.get(dsId).evidence.push(...evIds);
         a.type = 'serviceTask';
-        a.data_access = [{ data_store_id: dsId, access: n.operation === 'read' ? 'read' : 'write' }];
+        if (n.operation === 'read' || n.operation === 'write') {
+          const dsId = `DS_${slug(n.target || 'datos')}`;
+          if (!dataStores.has(dsId)) dataStores.set(dsId, { id: dsId, name: `Almacén de datos: ${n.target || 'desconocido'}`, evidence: [] });
+          dataStores.get(dsId).evidence.push(...evIds);
+          a.data_access = [{ data_store_id: dsId, access: n.operation }];
+        } else {
+          const description = 'Se observa la ejecución JDBC, pero no se conoce si el procedimiento lee, escribe o confirma cambios.';
+          a.description = description;
+          spec.uncertainties.push({ description, element_ids: [key], status: 'DESCONOCIDA' });
+        }
       } else if (n.type === 'external_call') {
         a.type = 'serviceTask';
         let host = 'destino no resuelto';
@@ -430,17 +436,23 @@ export function draftProcess({ projectDir, traceId, allTraces = null, processId 
   }
 
   // ---------- Resultados / excepciones ----------
-  const termKind = new Map();
-  for (const p of trace.paths || []) {
-    const t = nodes.get(p.terminal);
-    if (!t) continue;
-    const key = t.outcome ? t.outcome.replace(/\s*\(.*$/, '') : null;
-    if (key && !termKind.has(key)) termKind.set(key, p.kind);
+  // La enumeración de rutas es acotada. Usar alcanzabilidad del grafo
+  // para no confundir un 2xx después de un catch con un éxito de negocio.
+  const afterLocalCatch = new Set();
+  const pending = trace.nodes.filter((n) => n.type === 'catch' && !isHandlerCatch(n)).map((n) => n.id);
+  while (pending.length) {
+    const id = pending.pop();
+    if (afterLocalCatch.has(id)) continue;
+    afterLocalCatch.add(id);
+    for (const edge of outEdges(id)) pending.push(edge.to);
   }
   const outcomes = events.filter((e) => e.type === 'end').map((e, i) => {
     const key = (e.outcome || '').replace(/\s*\(.*$/, '');
     const status = /^(\d{3})/.exec(key)?.[1];
-    return { id: `OUT${i + 1}`, name: e.outcome || e.name, kind: termKind.get(key) || outcomeKindFromStatus(key), event_id: e.id, ...(status ? { http_status: key } : {}) };
+    const baseKind = outcomeKindFromStatus(key);
+    const mixed = spec.elements.get(e.id)?.trace_nodes.some((id) => afterLocalCatch.has(id));
+    const kind = baseKind === 'success' && mixed ? 'unknown' : baseKind;
+    return { id: `OUT${i + 1}`, name: e.outcome || e.name, kind, event_id: e.id, ...(status ? { http_status: key } : {}) };
   });
 
   const exceptions = [];

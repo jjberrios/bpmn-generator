@@ -124,9 +124,59 @@ test('el borrador conserva destinos excepcionales que no son catch y el resultad
   assert.equal(validateContract('process-definition', def).valid, true);
 });
 
+test('una auditoría después de un catch no se presenta como éxito HTTP 200 ni se inventa acceso JDBC', (t) => {
+  const { project, write, doc } = fixture(t);
+  const trace = doc.traces[0];
+  Object.assign(trace.nodes[2], { type: 'persistence', label: 'Ejecutar procedimiento', operation: 'unknown' });
+  trace.nodes.push(
+    { id: 'N5', type: 'catch', label: 'Captura SQLException', class: 'Test', evidence_id: 'EV1' },
+    { id: 'N6', type: 'action', label: 'Construir auditoría', class: 'Test', evidence_id: 'EV1' },
+  );
+  trace.edges.push(
+    { id: 'E5', from: 'N3', to: 'N5', kind: 'exception' },
+    { id: 'E6', from: 'N5', to: 'N6', kind: 'next' },
+    { id: 'E7', from: 'N6', to: 'N4', kind: 'next' },
+  );
+  write('execution-trace.json', doc);
+  const def = draftProcess({ projectDir: project, traceId: 'TR_EP1' });
+  assert.equal(validateContract('process-definition', def).valid, true);
+  assert.deepEqual(def.outcomes.map(({ kind, http_status }) => [kind, http_status]), [['unknown', '200 OK']]);
+  const jdbc = def.activities.find((a) => a.trace_nodes.includes('N3'));
+  assert.equal(jdbc.type, 'serviceTask');
+  assert.equal(jdbc.data_access, undefined);
+  assert.ok(def.uncertainties.some((u) => u.status === 'DESCONOCIDA' && u.element_ids.includes(jdbc.id)));
+});
+
 test('el pool se atribuye al módulo del punto de entrada, no al primer módulo inventariado', (t) => {
   const { project, write } = fixture(t);
   write('architecture-map.json', { modules: [{ name: 'integration', path: 'integration' }, { name: 'resource', path: 'resource' }], components: [{ class: 'Test', file: 'Test.java', line: 1 }], entry_points: [{ id: 'EP1', class: 'Test', method: 'run', kind: 'rest', file: 'resource/Test.java' }] });
   const def = draftProcess({ projectDir: project, traceId: 'TR_EP1' });
   assert.equal(def.participants.find((p) => p.is_pool).name, 'resource');
+});
+
+test('resolveFunctionalView usa functional-view.json y conserva la comprobación de cobertura', async () => {
+  const { resolveFunctionalView } = await import('../../tools/pipeline.mjs');
+  const { checkFunctionalCoverage } = await import('../../tools/analysis/functional-service-view.mjs');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fv-'));
+  const ev = [{ id: 'EV1', file: 'A.java', line_start: 1, line_end: 2, class: 'A', method: 'm', snippet: 'x', status: 'CONFIRMADA' }];
+  const base = (acts) => ({
+    schema_version: '1.0', id: 'P_m', name: 'P', description: 'd', abstraction_level: 'FUNCIONAL', scope_note: 'n', review_status: { state: 'PENDIENTE' },
+    entry_point: { kind: 'rest', class: 'A', method: 'm', file: 'A.java', line: 1 },
+    participants: [{ id: 'LN', name: 'L', kind: 'internal', justification: 'j', evidence_ids: ['EV1'] }],
+    activities: acts, events: [
+      { id: 'S', type: 'start', name: 'Inicio', participant_id: 'LN', evidence_ids: ['EV1'], evidence_status: 'CONFIRMADA' },
+      { id: 'E', type: 'end', name: 'Fin', participant_id: 'LN', outcome: '200 OK', evidence_ids: ['EV1'], evidence_status: 'CONFIRMADA' }],
+    decisions: [], flows: [{ id: 'F1', from: 'S', to: acts[0].id }, { id: 'F2', from: acts[0].id, to: 'E' }],
+    outcomes: [], exceptions: [], evidence: ev, uncertainties: [],
+  });
+  const act = (id) => ({ id, name: id, type: 'task', participant_id: 'LN', description: 'd', evidence_ids: ['EV1'], evidence_status: 'CONFIRMADA' });
+  const detail = base([act('A1')]);
+  const view = base([act('AV')]);
+  assert.equal(resolveFunctionalView(detail, dir).definition.activities[0].id, 'A1');
+  fs.writeFileSync(path.join(dir, 'functional-view.json'), JSON.stringify({ definition: view, covers: { AV: ['A1'] } }));
+  const r = resolveFunctionalView(detail, dir);
+  assert.equal(r.definition.activities[0].id, 'AV');
+  assert.equal(r.map.source, 'functional-view.json');
+  assert.equal(checkFunctionalCoverage(detail, r.definition, r.map).valid, true);
+  fs.rmSync(dir, { recursive: true, force: true });
 });
