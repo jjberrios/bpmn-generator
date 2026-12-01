@@ -31,7 +31,9 @@ coverage/
 *.p12
 *.pfx
 
-# Datos privados y resultados; conservar las carpetas vacías
+# Entradas locales (incluidas las referencias opcionales) y resultados privados
+/inputs/*
+!/inputs/projects/
 /inputs/projects/*
 !/inputs/projects/.gitkeep
 /workspace/*
@@ -39,5 +41,4 @@ coverage/
 /outputs/*
 !/outputs/.gitkeep
 
-# inputs/references/ y tests/fixtures/ se versionan intencionalmente.
-# No excluir globalmente ZIP, BPM, PNG o DOCX.
+# Los fixtures sintéticos en tests/fixtures/ sí se versionan.
