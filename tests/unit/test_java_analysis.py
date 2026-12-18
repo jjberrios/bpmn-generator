@@ -323,6 +323,26 @@ import javax.ws.rs.POST;
         self.assertEqual(len([n for n in t["nodes"] if n["type"] == "persistence"]), 1)
         self.assertTrue(any(n["type"] == "loop" for n in t["nodes"]))
 
+    def test_mdb_jms_es_punto_de_entrada_con_fin_implicito(self):
+        source = '''
+import javax.ejb.MessageDriven;
+import javax.jms.Message;
+import javax.jms.MessageListener;
+@MessageDriven class Bean implements MessageListener {
+    public void onMessage(Message message) {
+        if (message != null) { service.process(message); }
+    }
+}
+'''
+        with open(os.path.join(self.tmp.name, "Bean.java"), "w", encoding="utf-8") as f:
+            f.write(source)
+        idx = ProjectIndex(self.tmp.name, [{"path": "Bean.java", "category": "source", "language": "java"}])
+        eps = [e for e in discover_entry_points(idx) if e["class"] == "Bean"]
+        self.assertEqual(len(eps), 1)
+        self.assertEqual(eps[0]["kind"], "listener")
+        t = TraceBuilder(idx, eps[0], "TR_EP1").build()
+        self.assertTrue(any(n["type"] == "return" for n in t["nodes"]))
+
 
 if __name__ == "__main__":
     unittest.main()

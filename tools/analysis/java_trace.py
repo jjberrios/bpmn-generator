@@ -196,8 +196,10 @@ class TraceBuilder:
             ends = [(entry_id, "next", None)]
             ends = self.walk_method_body(ctx, ends)
             # fin sin return explícito (void) en el método de entrada
-            for end in ends:
-                pass
+            if ends and self.entry.get("kind") == "listener" and mi.node is not None:
+                body = mi.node.child_by_field_name("body")
+                rid = self.node("return", "Fin del método", ctx, body if body is not None else mi.node, outcome="Mensaje procesado (consumidor JMS sin respuesta)")
+                self.connect(ends, rid)
         except _Truncated:
             pass
         paths = self.enumerate_paths()
@@ -923,6 +925,10 @@ def discover_entry_points(idx: ProjectIndex) -> list:
                     counter += 1
                     entries.append({"id": f"EP{counter}", "kind": LISTENER_ANNOTATIONS[a.name], "path": a.raw[:120], "class": ci.name, "method": m.name,
                                     "file": ci.file, "line": m.line_start, "annotations": [x.name for x in m.annotations], "class_key": ci.name, "method_line": m.line_start})
+            if m.name == "onMessage" and ("MessageDriven" in ci.ann_names or "MessageListener" in ci.implements):
+                counter += 1
+                entries.append({"id": f"EP{counter}", "kind": "listener", "path": "JMS MessageListener.onMessage", "class": ci.name, "method": m.name,
+                                "file": ci.file, "line": m.line_start, "annotations": [x.name for x in m.annotations], "class_key": ci.name, "method_line": m.line_start})
             if m.name == "main" and any("static" in node_text(ci.source, ch) for ch in m.node.children if ch.type == "modifiers"):
                 counter += 1
                 entries.append({"id": f"EP{counter}", "kind": "main", "class": ci.name, "method": "main", "file": ci.file, "line": m.line_start,
